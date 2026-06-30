@@ -1,6 +1,7 @@
 import { WebSocketServer } from 'ws';
 import { verifyToken } from './auth.js';
 import { getFile, listShareTargets, listChangesForUser } from './db.js';
+import { publish, subscribe, busReady } from './bus.js';
 
 // Remote → Local sync. Each device opens ONE authenticated WebSocket; the server pushes a
 // ChangeEvent whenever a file that device can see changes. This is the real-time half of
@@ -8,10 +9,11 @@ import { getFile, listShareTargets, listChangesForUser } from './db.js';
 //
 // Registry: userId -> Set<ws>. One user may be signed in on several devices, so we fan a
 // change out to every socket they hold. This map is per-PROCESS — across multiple Container
-// App replicas a user's socket lives on only one replica, so Phase 8 adds Redis pub/sub to
-// fan changes to whichever replica holds the socket.
+// App replicas a user's socket lives on only one replica, so changes are fanned out via
+// Redis pub/sub (Phase 8): every replica subscribes and delivers to ITS local sockets.
 
 const clients = new Map();
+const CHANNEL = 'sync';
 
 function add(userId, ws) {
   if (!clients.has(userId)) clients.set(userId, new Set());
@@ -28,8 +30,8 @@ function changeEvent(file, type) {
   return { fileId: file.id, type, ts: file.updatedAt, file };
 }
 
-// Send a ChangeEvent to every device of the given users (only those currently connected).
-export function emitToUsers(file, type, userIds) {
+// Deliver a ChangeEvent to this PROCESS's own sockets for the given users.
+function deliverLocal(file, type, userIds) {
   const msg = JSON.stringify(changeEvent(file, type));
   for (const uid of new Set(userIds)) {
     const set = clients.get(uid);
@@ -38,10 +40,29 @@ export function emitToUsers(file, type, userIds) {
   }
 }
 
+// Fan a ChangeEvent out to every device of the given users, ACROSS replicas. With Redis we
+// publish once and let each replica's subscription (including this one's) deliver locally —
+// a single code path. Without Redis we deliver to our own sockets directly.
+export async function emitToUsers(file, type, userIds) {
+  if (busReady()) await publish(CHANNEL, JSON.stringify({ file, type, userIds }));
+  else deliverLocal(file, type, userIds);
+}
+
 // Notify EVERYONE who can see a file (owner + all it's shared with) that it changed.
 export async function emitChange(file, type) {
   const targets = [file.uploadedBy, ...(await listShareTargets(file.id))];
-  emitToUsers(file, type, targets);
+  await emitToUsers(file, type, targets);
+}
+
+// Subscribe this replica to the cross-replica change channel (call once at startup).
+export async function startSyncBus() {
+  if (!busReady()) return;
+  await subscribe(CHANNEL, (raw) => {
+    try {
+      const { file, type, userIds } = JSON.parse(raw);
+      deliverLocal(file, type, userIds);
+    } catch (e) { console.error('sync bus message error:', e.message); }
+  });
 }
 
 // Polling assembly.

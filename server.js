@@ -5,14 +5,15 @@ import { config, validateConfig } from './config.js';
 import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, findUploadingByFingerprint, cosmosReady } from './db.js';
 import { uploadSasUrl, downloadSasUrl, blockUploadSasUrl, getUncommittedBlockIds, commitBlocks, blobExists, chunkBlobName, ensureContainer, blobReady } from './blob.js';
 import { issueToken, requireAuth } from './auth.js';
-import { attachSyncWS, emitChange, emitToUsers, getChanges, connectedUsers } from './sync.js';
+import { attachSyncWS, emitChange, emitToUsers, getChanges, connectedUsers, startSyncBus } from './sync.js';
+import { busReady, closeBus } from './bus.js';
 
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '4mb' }));   // metadata + chunk manifest only — file bytes never hit this server
 
 app.get('/health', (_req, res) =>
-  res.json({ ok: true, cosmos: cosmosReady(), storage: blobReady(), wsClients: connectedUsers() }));
+  res.json({ ok: true, cosmos: cosmosReady(), storage: blobReady(), bus: busReady(), wsClients: connectedUsers() }));
 
 // Dev-only: mint a token for a user id without a real login. Teaching aid.
 app.post('/dev/token', (req, res) => {
@@ -381,7 +382,24 @@ async function start() {
   if (blobReady()) {
     try { await ensureContainer(); } catch (e) { console.warn('ensureContainer:', e.message); }
   }
+  await startSyncBus();   // subscribe this replica to cross-replica sync events (if Redis set)
   server.listen(config.port, () => console.log(`dropbox-azure listening on :${config.port}`));
 }
+
+// Graceful shutdown — Container Apps sends SIGTERM on scale-in. Stop accepting connections
+// and drain Redis so in-flight sync events aren't lost, with a hard-timeout backstop.
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received — shutting down`);
+  const backstop = setTimeout(() => process.exit(0), 10000);
+  backstop.unref();
+  server.close();
+  await closeBus();
+  process.exit(0);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 start();
