@@ -49,5 +49,25 @@ BOB=$(curl -fs -X POST "$BASE/dev/token" -H 'Content-Type: application/json' \
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/files/$FILE_ID" -H "Authorization: Bearer $BOB")
 [ "$CODE" = "403" ] && pass "non-owner read denied (403)" || fail "authz ($CODE)"
 
-rm -f "$TMP" "$DL"
+# ── Phase 3: FR3 share + view shared (ACL) ────────────────────────────────────
+echo "▶ Phase 3 — share"
+curl -fs -X POST "$BASE/files/$FILE_ID/share" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"users":["bob"]}' >/dev/null
+pass "alice shares file with bob"
+
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/files/$FILE_ID" -H "Authorization: Bearer $BOB")
+[ "$CODE" = "200" ] && pass "shared user can now read (200)" || fail "post-share read ($CODE)"
+
+BDL=$(mktemp)
+curl -fsL "$BASE/files/$FILE_ID/content" -H "Authorization: Bearer $BOB" -o "$BDL"
+diff -q "$TMP" "$BDL" >/dev/null && pass "shared user downloads matching bytes" || fail "shared integrity"
+
+COUNT=$(curl -fs "$BASE/files/shared" -H "Authorization: Bearer $BOB" | jqpy "['files'].__len__()")
+[ "$COUNT" -ge 1 ] && pass "appears in bob's shared-with-me ($COUNT)" || fail "shared list empty"
+
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/files/$FILE_ID/share" \
+  -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{"users":["carol"]}')
+[ "$CODE" = "403" ] && pass "non-owner re-share denied (403)" || fail "reshare authz ($CODE)"
+
+rm -f "$TMP" "$DL" "$BDL"
 echo "✅ all smoke tests passed"

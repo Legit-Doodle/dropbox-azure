@@ -2,7 +2,7 @@ import express from 'express';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { config, validateConfig } from './config.js';
-import { saveFile, getFile, listFilesByOwner, cosmosReady } from './db.js';
+import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, cosmosReady } from './db.js';
 import { uploadSasUrl, downloadSasUrl, blobExists, ensureContainer, blobReady } from './blob.js';
 import { issueToken, requireAuth } from './auth.js';
 
@@ -21,10 +21,15 @@ app.post('/dev/token', (req, res) => {
   res.json({ token: issueToken(sub) });
 });
 
-// Authorization helper. Phase 2: only the owner can read/confirm a file.
-// Phase 3 will extend read access to users the file was shared with.
+// Authorization helpers.
+//   isOwner — write/confirm/share decisions stay owner-only.
+//   canRead — read access: the owner OR any user the file was shared with (ACL edge).
 function isOwner(file, userId) {
   return file.uploadedBy === userId;
+}
+async function canRead(file, userId) {
+  if (isOwner(file, userId)) return true;
+  return Boolean(await getShare(file.id, userId));
 }
 
 // ── FR1: upload ───────────────────────────────────────────────────────────────
@@ -84,15 +89,48 @@ app.get('/files', requireAuth(), async (req, res) => {
   res.json({ files: await listFilesByOwner(req.user.sub) });
 });
 
-// ── FR2: download ───────────────────────────────────────────────────────────
-// GET /files/:id -> { file, downloadUrl }. The downloadUrl is a short-lived READ SAS;
-// the client fetches the bytes DIRECTLY from Blob with it. Signing the URL is the
-// access-control decision — only callers allowed to read the file ever get one.
-// (Phase 1: owner only. Phase 3 widens this to shared users.)
-app.get('/files/:id', requireAuth(), async (req, res) => {
+// ── FR3: share ────────────────────────────────────────────────────────────────
+// POST /files/:id/share { users: ["bob", ...] } -> grant read access (owner only).
+// Each grant is an ACL edge in the shares container. Sharer identity is from the token.
+app.post('/files/:id/share', requireAuth(), async (req, res) => {
   const file = await getFile(req.params.id);
   if (!file) return res.status(404).json({ error: 'file_not_found' });
   if (!isOwner(file, req.user.sub)) return res.status(403).json({ error: 'forbidden' });
+
+  const users = Array.isArray(req.body?.users) ? req.body.users : [];
+  if (!users.length) return res.status(400).json({ error: 'users[] required' });
+
+  const shared = [];
+  for (const u of users) {
+    if (!u || u === file.uploadedBy) continue;      // skip empties / sharing with self
+    await addShare(file.id, u, req.user.sub);
+    shared.push(u);
+  }
+  res.status(201).json({ fileId: file.id, sharedWith: shared });
+});
+
+// GET /files/shared -> files OTHER people shared with me. Single-partition query on the
+// shares container, then resolve each edge to fresh file metadata (point reads).
+// NOTE: must be declared BEFORE GET /files/:id so "shared" isn't captured as an :id.
+app.get('/files/shared', requireAuth(), async (req, res) => {
+  const edges = await listSharesForUser(req.user.sub);
+  const files = [];
+  for (const e of edges) {
+    const f = await getFile(e.fileId);
+    if (f) files.push({ ...f, sharedBy: e.sharedBy, sharedAt: e.createdAt });
+  }
+  res.json({ files });
+});
+
+// ── FR2: download ───────────────────────────────────────────────────────────
+// GET /files/:id -> { file, downloadUrl }. The downloadUrl is a short-lived READ SAS;
+// the client fetches the bytes DIRECTLY from Blob with it. Signing the URL is the
+// access-control decision — only callers allowed to read the file ever get one
+// (owner OR a user it was shared with, via canRead).
+app.get('/files/:id', requireAuth(), async (req, res) => {
+  const file = await getFile(req.params.id);
+  if (!file) return res.status(404).json({ error: 'file_not_found' });
+  if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
 
   // Only hand back a download URL once the bytes are actually there.
   const downloadUrl = file.status === 'uploaded' ? downloadSasUrl(file.id) : null;
@@ -104,7 +142,7 @@ app.get('/files/:id', requireAuth(), async (req, res) => {
 app.get('/files/:id/content', requireAuth(), async (req, res) => {
   const file = await getFile(req.params.id);
   if (!file) return res.status(404).json({ error: 'file_not_found' });
-  if (!isOwner(file, req.user.sub)) return res.status(403).json({ error: 'forbidden' });
+  if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
   if (file.status !== 'uploaded') return res.status(409).json({ error: 'not_uploaded_yet' });
   res.redirect(302, downloadSasUrl(file.id));
 });
