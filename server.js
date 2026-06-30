@@ -2,14 +2,14 @@ import express from 'express';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { config, validateConfig } from './config.js';
-import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, cosmosReady } from './db.js';
-import { uploadSasUrl, downloadSasUrl, blobExists, ensureContainer, blobReady } from './blob.js';
+import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, findUploadingByFingerprint, cosmosReady } from './db.js';
+import { uploadSasUrl, downloadSasUrl, blockUploadSasUrl, getUncommittedBlockIds, commitBlocks, blobExists, ensureContainer, blobReady } from './blob.js';
 import { issueToken, requireAuth } from './auth.js';
 import { attachSyncWS, emitChange, emitToUsers, getChanges, connectedUsers } from './sync.js';
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '256kb' }));   // metadata only — bytes never hit this server
+app.use(express.json({ limit: '4mb' }));   // metadata + chunk manifest only — file bytes never hit this server
 
 app.get('/health', (_req, res) =>
   res.json({ ok: true, cosmos: cosmosReady(), storage: blobReady(), wsClients: connectedUsers() }));
@@ -93,6 +93,126 @@ app.get('/files', requireAuth(), async (req, res) => {
   res.json({ files: await listFilesByOwner(req.user.sub) });
 });
 
+// ── DD1: large files — chunked, resumable upload via Block Blobs ───────────────
+// Azure Block Blobs are the equivalent of S3 Multipart Upload:
+//   client Put Block (stage) → server Get Block List (verify) → server Put Block List (assemble).
+// The blob is content-addressed by the file's full SHA-256 fingerprint, so identical
+// content is stored once (dedup) and an interrupted upload resumes by re-staging only the
+// blocks Blob doesn't already have.
+
+function blockIdForIndex(i) {
+  // Azure requires every blockId for a blob to be the SAME length before base64. Zero-pad
+  // the index (supports up to 100M chunks ≈ 800TB at 8MB — comfortably past our 50GB target).
+  return Buffer.from(String(i).padStart(8, '0')).toString('base64');
+}
+
+function buildChunks(manifest, allUploaded) {
+  return manifest.map((c, i) => ({
+    id: `c${i}`,
+    blockId: blockIdForIndex(i),
+    fingerprint: c.fingerprint,
+    size: c.size,
+    status: allUploaded ? 'uploaded' : 'not-uploaded',
+  }));
+}
+
+// POST /files/initiate { name, size, mimeType, fingerprint, chunks:[{fingerprint,size}] }
+//   -> dedup hit:   { fileId, dedup:true, file }
+//   -> new/resume:  { fileId, uploadUrl, blocks:[{chunkId,blockId}] }  (only MISSING blocks)
+app.post('/files/initiate', requireAuth(), async (req, res) => {
+  try {
+    const { name, size, mimeType, fingerprint, chunks } = req.body ?? {};
+    if (!name || typeof size !== 'number' || !fingerprint || !Array.isArray(chunks) || !chunks.length) {
+      return res.status(400).json({ error: 'name, size, fingerprint and chunks[] are required' });
+    }
+    const blobName = fingerprint;   // content-addressed blob → automatic dedup
+
+    // 1) DEDUP — identical content already committed? Instant upload, zero bytes transferred.
+    if (await blobExists(blobName)) {
+      const now = new Date().toISOString();
+      const file = {
+        id: randomUUID(), name, size, mimeType: mimeType || 'application/octet-stream',
+        uploadedBy: req.user.sub, fingerprint, blobName, status: 'uploaded',
+        chunks: buildChunks(chunks, true), createdAt: now, updatedAt: now,
+      };
+      await saveFile(file);
+      await emitChange(file, 'created');     // new file appears on the user's devices
+      return res.status(201).json({ fileId: file.id, dedup: true, file, blocks: [] });
+    }
+
+    // 2) RESUME — an in-progress upload of this content by this user, else create fresh.
+    let file = await findUploadingByFingerprint(req.user.sub, fingerprint);
+    if (!file) {
+      const now = new Date().toISOString();
+      file = {
+        id: randomUUID(), name, size, mimeType: mimeType || 'application/octet-stream',
+        uploadedBy: req.user.sub, fingerprint, blobName, status: 'uploading',
+        chunks: buildChunks(chunks, false), createdAt: now, updatedAt: now,
+      };
+    }
+
+    // Reconcile chunk state with Blob's source of truth (survives a client/server crash).
+    const staged = await getUncommittedBlockIds(blobName);
+    for (const ch of file.chunks) if (staged.has(ch.blockId)) ch.status = 'uploaded';
+    file.updatedAt = new Date().toISOString();
+    await saveFile(file);
+
+    const blocks = file.chunks.filter((ch) => ch.status !== 'uploaded')
+      .map((ch) => ({ chunkId: ch.id, blockId: ch.blockId }));
+    res.status(201).json({
+      fileId: file.id, dedup: false, blobName,
+      uploadUrl: blockUploadSasUrl(blobName),   // client appends &comp=block&blockid=<id>
+      blocks, uploaded: file.chunks.length - blocks.length, total: file.chunks.length,
+    });
+  } catch (err) {
+    console.error('initiate error:', err.message);
+    res.status(500).json({ error: 'initiate_failed', detail: err.message });
+  }
+});
+
+// PATCH /files/:id/chunks { chunkId } -> mark a chunk uploaded (after verifying with Blob).
+// Mirrors the article's "PATCH chunk status, backend verifies with ListParts" step, so
+// progress + resumability are tracked in metadata, not just trusted from the client.
+app.patch('/files/:id/chunks', requireAuth(), async (req, res) => {
+  const file = await getFile(req.params.id);
+  if (!file) return res.status(404).json({ error: 'file_not_found' });
+  if (!isOwner(file, req.user.sub)) return res.status(403).json({ error: 'forbidden' });
+
+  const ch = (file.chunks || []).find((c) => c.id === req.body?.chunkId);
+  if (!ch) return res.status(400).json({ error: 'unknown chunkId' });
+
+  const staged = await getUncommittedBlockIds(file.blobName);     // Azure's ListParts
+  if (!staged.has(ch.blockId)) return res.status(409).json({ error: 'block_not_staged' });
+  ch.status = 'uploaded';
+  file.updatedAt = new Date().toISOString();
+  await saveFile(file);
+  const uploaded = file.chunks.filter((c) => c.status === 'uploaded').length;
+  res.json({ chunkId: ch.id, status: 'uploaded', uploaded, total: file.chunks.length });
+});
+
+// POST /files/:id/complete -> assemble staged blocks into the final blob (Put Block List).
+app.post('/files/:id/complete', requireAuth(), async (req, res) => {
+  const file = await getFile(req.params.id);
+  if (!file) return res.status(404).json({ error: 'file_not_found' });
+  if (!isOwner(file, req.user.sub)) return res.status(403).json({ error: 'forbidden' });
+
+  // Idempotent: a retry after a successful assemble just returns the file.
+  if (file.status === 'uploaded' && await blobExists(file.blobName)) return res.json(file);
+
+  // Every block must be staged before we assemble (Azure's CompleteMultipartUpload).
+  const staged = await getUncommittedBlockIds(file.blobName);
+  const missing = file.chunks.filter((c) => !staged.has(c.blockId)).map((c) => c.id);
+  if (missing.length) return res.status(409).json({ error: 'incomplete', missing });
+
+  await commitBlocks(file.blobName, file.chunks.map((c) => c.blockId), file.mimeType);
+  for (const c of file.chunks) c.status = 'uploaded';
+  file.status = 'uploaded';
+  file.updatedAt = new Date().toISOString();
+  await saveFile(file);
+  await emitChange(file, 'created');     // reuse Phase 4 sync push
+  res.json(file);
+});
+
 // ── FR3: share ────────────────────────────────────────────────────────────────
 // POST /files/:id/share { users: ["bob", ...] } -> grant read access (owner only).
 // Each grant is an ACL edge in the shares container. Sharer identity is from the token.
@@ -147,8 +267,9 @@ app.get('/files/:id', requireAuth(), async (req, res) => {
   if (!file) return res.status(404).json({ error: 'file_not_found' });
   if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
 
-  // Only hand back a download URL once the bytes are actually there.
-  const downloadUrl = file.status === 'uploaded' ? downloadSasUrl(file.id) : null;
+  // Only hand back a download URL once the bytes are actually there. Large-file uploads
+  // are content-addressed (blobName = fingerprint); single-shot Phase-1 files use the id.
+  const downloadUrl = file.status === 'uploaded' ? downloadSasUrl(file.blobName ?? file.id) : null;
   res.json({ file, downloadUrl });
 });
 
@@ -159,7 +280,7 @@ app.get('/files/:id/content', requireAuth(), async (req, res) => {
   if (!file) return res.status(404).json({ error: 'file_not_found' });
   if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
   if (file.status !== 'uploaded') return res.status(409).json({ error: 'not_uploaded_yet' });
-  res.redirect(302, downloadSasUrl(file.id));
+  res.redirect(302, downloadSasUrl(file.blobName ?? file.id));
 });
 
 const server = createServer(app);

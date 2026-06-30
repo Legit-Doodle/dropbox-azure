@@ -55,6 +55,18 @@ export async function listFilesByOwner(userId) {
   return resources;
 }
 
+// Resume lookup (Phase 5): an in-progress upload of this exact content by this user.
+// The fingerprint is the file's full-content SHA-256, so re-initiating the same file
+// finds the half-done record and we upload only the missing chunks.
+export async function findUploadingByFingerprint(userId, fingerprint) {
+  const { files } = init();
+  const { resources } = await files.items.query({
+    query: "SELECT * FROM c WHERE c.uploadedBy = @u AND c.fingerprint = @f AND c.status = 'uploading'",
+    parameters: [{ name: '@u', value: userId }, { name: '@f', value: fingerprint }],
+  }).fetchAll();
+  return resources[0] ?? null;
+}
+
 // --- Share (ACL) access patterns ---
 // Each share is an EDGE: file X is readable by user Y. id = "X:Y", partition = Y.
 // Pure pointer (no copied metadata) so the file's name/size live in one place only.

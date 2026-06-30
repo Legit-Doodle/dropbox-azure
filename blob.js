@@ -67,7 +67,46 @@ export function downloadSasUrl(blobName) {
 
 // Does the blob actually exist? Used by PATCH /files/:id to confirm the client really
 // finished the direct-to-Blob upload before we flip metadata status to "uploaded".
+// NB: a blob with only *uncommitted* blocks does NOT "exist" yet — exists() is true only
+// after Put Block List commits — which is exactly what we want for large-file dedup.
 export async function blobExists(blobName) {
   const c = svc().getContainerClient(config.storage.container);
   return c.getBlockBlobClient(blobName).exists();
+}
+
+// ── Phase 5: large files via Block Blobs (Azure's S3-Multipart-Upload equivalent) ──
+// Flow: client stages each chunk with Put Block (write SAS, below) → server verifies with
+// Get Block List → server assembles with Put Block List. The blob is content-addressed by
+// the file's fingerprint, so identical content lands on one blob (free dedup).
+
+// Write SAS for staging blocks. The client appends &comp=block&blockid=<id> to this URL
+// for each Put Block (comp/blockid are NOT part of the SAS signature, so this is allowed),
+// then calls /complete which assembles server-side.
+export function blockUploadSasUrl(blobName) {
+  return sasUrl(blobName, 'cw');
+}
+
+function blockBlob(blobName) {
+  return svc().getContainerClient(config.storage.container).getBlockBlobClient(blobName);
+}
+
+// Which blockIds has the client successfully staged (uncommitted) on this blob? This is
+// Azure's answer to S3 ListParts — the server-side source of truth for resuming an upload.
+export async function getUncommittedBlockIds(blobName) {
+  try {
+    const list = await blockBlob(blobName).getBlockList('uncommitted');
+    return new Set((list.uncommittedBlocks || []).map((b) => b.name));
+  } catch (err) {
+    if (err.statusCode === 404 || err.code === 'BlobNotFound') return new Set();
+    throw err;
+  }
+}
+
+// Assemble the staged blocks, in order, into the final committed blob (Put Block List —
+// Azure's CompleteMultipartUpload). After this the blob is one normal object: Phase 2's
+// single-shot SAS download just works. Optionally pins the content type.
+export async function commitBlocks(blobName, blockIds, contentType) {
+  await blockBlob(blobName).commitBlockList(blockIds, {
+    blobHTTPHeaders: contentType ? { blobContentType: contentType } : undefined,
+  });
 }

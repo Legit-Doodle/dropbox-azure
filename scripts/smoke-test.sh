@@ -79,5 +79,12 @@ else
   echo "  SKIP ws push proof (node not found)"
 fi
 
+# ── Phase 5: DD1 large files (chunked, resumable, deduped) ─────────────────────
+if command -v node >/dev/null 2>&1; then
+  node "$(dirname "$0")/chunk-upload.mjs" "$BASE"   # chunk/resume/dedup proof (self-asserts)
+else
+  echo "  SKIP large-file proof (node not found)"
+fi
+
 rm -f "$TMP" "$DL" "$BDL"
 echo "✅ all smoke tests passed"
