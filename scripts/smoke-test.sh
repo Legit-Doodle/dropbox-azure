@@ -35,5 +35,19 @@ STATUS=$(curl -fs -X PATCH "$BASE/files/$FILE_ID" -H "Authorization: Bearer $TOK
   -H 'Content-Type: application/json' -d '{"status":"uploaded"}' | jqpy "['status']")
 [ "$STATUS" = "uploaded" ] && pass "PATCH confirm -> uploaded" || fail "confirm ($STATUS)"
 
-rm -f "$TMP"
+# ── Phase 2: FR2 download (direct-from-Blob via read SAS) ──────────────────────
+echo "▶ Phase 2 — download"
+DURL=$(curl -fs "$BASE/files/$FILE_ID" -H "Authorization: Bearer $TOKEN" | jqpy "['downloadUrl']")
+echo "$DURL" | grep -q 'sp=r' && pass "GET /files/:id -> read SAS (sp=r)" || fail "download URL perms"
+
+DL=$(mktemp)
+curl -fsL "$BASE/files/$FILE_ID/content" -H "Authorization: Bearer $TOKEN" -o "$DL"
+diff -q "$TMP" "$DL" >/dev/null && pass "downloaded bytes match original" || fail "integrity mismatch"
+
+BOB=$(curl -fs -X POST "$BASE/dev/token" -H 'Content-Type: application/json' \
+  -d '{"sub":"bob"}' | jqpy "['token']")
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/files/$FILE_ID" -H "Authorization: Bearer $BOB")
+[ "$CODE" = "403" ] && pass "non-owner read denied (403)" || fail "authz ($CODE)"
+
+rm -f "$TMP" "$DL"
 echo "✅ all smoke tests passed"
