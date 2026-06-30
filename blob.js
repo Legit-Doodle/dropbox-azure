@@ -3,6 +3,7 @@ import {
   StorageSharedKeyCredential,
   generateBlobSASQueryParameters,
   BlobSASPermissions,
+  SASProtocol,
 } from '@azure/storage-blob';
 import { config } from './config.js';
 
@@ -39,15 +40,18 @@ export async function ensureContainer() {
 }
 
 // Core SAS generator. `perms` is a string like 'cw' (create+write) or 'r' (read).
-// The signature embeds the blob name, the permissions, and an expiry — so the URL is
-// useless after `sasTtlMinutes` and can't be repurposed for another blob or verb.
-function sasUrl(blobName, perms) {
+// The signature embeds the blob name, permissions, an expiry, AND the protocol — so the
+// URL is useless after its TTL, can't be repurposed for another blob/verb, and (Phase 7)
+// only works over HTTPS. Read URLs get a short TTL to limit the blast radius of a leaked
+// link (a SAS is a bearer token); write URLs get longer so big uploads have time to finish.
+function sasUrl(blobName, perms, ttlMinutes) {
   const startsOn = new Date(Date.now() - 60 * 1000);                 // 1-min clock-skew grace
-  const expiresOn = new Date(Date.now() + config.sasTtlMinutes * 60 * 1000);
+  const expiresOn = new Date(Date.now() + (ttlMinutes ?? config.sasReadTtlMinutes) * 60 * 1000);
   const sas = generateBlobSASQueryParameters({
     containerName: config.storage.container,
     blobName,
     permissions: BlobSASPermissions.parse(perms),
+    protocol: SASProtocol.Https,                                     // HTTPS-only (in transit)
     startsOn,
     expiresOn,
   }, cred()).toString();
@@ -66,13 +70,14 @@ export function chunkBlobName(fingerprint, compressed) {
 }
 
 // Upload URL: create + write only. The client PUTs the bytes straight to this URL.
+// Longer (write) TTL so large/resumable uploads have time to finish.
 export function uploadSasUrl(blobName) {
-  return sasUrl(blobName, 'cw');
+  return sasUrl(blobName, 'cw', config.sasWriteTtlMinutes);
 }
 
-// Download URL: read only (used in Phase 2).
+// Download URL: read only (used in Phase 2). Short (read) TTL — a leaked link dies fast.
 export function downloadSasUrl(blobName) {
-  return sasUrl(blobName, 'r');
+  return sasUrl(blobName, 'r', config.sasReadTtlMinutes);
 }
 
 // Does the blob actually exist? Used by PATCH /files/:id to confirm the client really
@@ -93,7 +98,7 @@ export async function blobExists(blobName) {
 // for each Put Block (comp/blockid are NOT part of the SAS signature, so this is allowed),
 // then calls /complete which assembles server-side.
 export function blockUploadSasUrl(blobName) {
-  return sasUrl(blobName, 'cw');
+  return sasUrl(blobName, 'cw', config.sasWriteTtlMinutes);
 }
 
 function blockBlob(blobName) {

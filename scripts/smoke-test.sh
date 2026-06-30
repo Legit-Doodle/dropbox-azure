@@ -93,5 +93,17 @@ else
   echo "  SKIP delta-sync proof (node not found)"
 fi
 
+# ── Phase 7: DD3 security — HTTPS-pinned, short-lived SAS ──────────────────────
+echo "▶ Phase 7 — security"
+DURL=$(curl -fs "$BASE/files/$FILE_ID" -H "Authorization: Bearer $TOKEN" | jqpy "['downloadUrl']")
+echo "$DURL" | grep -q 'spr=https' && pass "download SAS is HTTPS-only (spr=https)" || fail "SAS not https-pinned"
+WIN=$(echo "$DURL" | python3 -c "
+import sys,urllib.parse,datetime
+q=urllib.parse.parse_qs(urllib.parse.urlparse(sys.stdin.read().strip()).query)
+st=datetime.datetime.fromisoformat(q['st'][0].replace('Z','+00:00'))
+se=datetime.datetime.fromisoformat(q['se'][0].replace('Z','+00:00'))
+print(int((se-st).total_seconds()//60))")
+[ "$WIN" -le 11 ] && pass "read SAS short-lived (${WIN} min window)" || fail "read SAS TTL too long (${WIN} min)"
+
 rm -f "$TMP" "$DL" "$BDL"
 echo "✅ all smoke tests passed"

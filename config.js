@@ -25,9 +25,10 @@ export const config = {
     container: process.env.STORAGE_CONTAINER || 'files',
   },
 
-  // How long a generated SAS URL stays valid (minutes). Short by design (Phase 7 security):
-  // a leaked URL is only useful for a few minutes.
-  sasTtlMinutes: Number(process.env.SAS_TTL_MINUTES) || 15,
+  // SAS lifetimes (Phase 7 security). Reads are short — a leaked download link (a SAS is a
+  // bearer token) dies fast. Writes are longer so large/resumable uploads can finish.
+  sasReadTtlMinutes: Number(process.env.SAS_READ_TTL_MINUTES) || 5,
+  sasWriteTtlMinutes: Number(process.env.SAS_WRITE_TTL_MINUTES) || 60,
 
   // Secret used to sign auth tokens. In Azure this is injected as a secret.
   authSecret: process.env.AUTH_SECRET || DEFAULT_AUTH_SECRET,
