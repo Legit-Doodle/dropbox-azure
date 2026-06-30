@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { config, validateConfig } from './config.js';
 import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, findUploadingByFingerprint, cosmosReady } from './db.js';
-import { uploadSasUrl, downloadSasUrl, blockUploadSasUrl, getUncommittedBlockIds, commitBlocks, blobExists, ensureContainer, blobReady } from './blob.js';
+import { uploadSasUrl, downloadSasUrl, blockUploadSasUrl, getUncommittedBlockIds, commitBlocks, blobExists, chunkBlobName, ensureContainer, blobReady } from './blob.js';
 import { issueToken, requireAuth } from './auth.js';
 import { attachSyncWS, emitChange, emitToUsers, getChanges, connectedUsers } from './sync.js';
 
@@ -213,6 +213,86 @@ app.post('/files/:id/complete', requireAuth(), async (req, res) => {
   res.json(file);
 });
 
+// ── DD2: fast — content-addressed chunks + manifest (compression + delta sync) ────
+// This is the production delta-sync model. A file VERSION is a manifest: an ordered list
+// of CDC chunk fingerprints. Each chunk is stored ONCE in Blob keyed by its content hash
+// (chunk/<fp>), so an edit only uploads the chunk(s) that actually changed, and identical
+// chunks dedup across files AND versions.
+
+// POST /chunks/probe { compressed, fingerprints:[...] } -> { missing:[...], upload:{fp:sasUrl} }
+// The client asks "which of these chunks do you already have?" and gets write SAS URLs for
+// only the missing ones — this is what makes delta sync transfer just the changed chunks.
+// (Chunks are a global content-addressed store, like real Dropbox; auth is still required.)
+app.post('/chunks/probe', requireAuth(), async (req, res) => {
+  const { compressed = false, fingerprints } = req.body ?? {};
+  if (!Array.isArray(fingerprints) || !fingerprints.length) {
+    return res.status(400).json({ error: 'fingerprints[] required' });
+  }
+  const missing = [];
+  const upload = {};
+  for (const fp of new Set(fingerprints)) {
+    const name = chunkBlobName(fp, compressed);
+    if (!(await blobExists(name))) { missing.push(fp); upload[fp] = uploadSasUrl(name); }
+  }
+  res.json({ missing, upload });
+});
+
+// POST /files/commit-manifest { fileId?, name, size, mimeType, fingerprint, compressed, chunks:[{fingerprint,size}] }
+// Save (a new version of) a file as a manifest, after verifying every referenced chunk is
+// in Blob. Omit fileId for a new file; pass it to push a new version of an existing one.
+app.post('/files/commit-manifest', requireAuth(), async (req, res) => {
+  try {
+    const { fileId, name, size, mimeType, fingerprint, compressed = false, chunks } = req.body ?? {};
+    if (!name || typeof size !== 'number' || !fingerprint || !Array.isArray(chunks) || !chunks.length) {
+      return res.status(400).json({ error: 'name, size, fingerprint and chunks[] are required' });
+    }
+    for (const c of chunks) {
+      if (!(await blobExists(chunkBlobName(c.fingerprint, compressed)))) {
+        return res.status(409).json({ error: 'missing_chunk', fingerprint: c.fingerprint });
+      }
+    }
+
+    const now = new Date().toISOString();
+    let file = fileId ? await getFile(fileId) : null;
+    if (file) {
+      if (!isOwner(file, req.user.sub)) return res.status(403).json({ error: 'forbidden' });
+    } else {
+      file = { id: randomUUID(), uploadedBy: req.user.sub, createdAt: now, version: 0 };
+    }
+    Object.assign(file, {
+      name, size, mimeType: mimeType || 'application/octet-stream',
+      fingerprint, storage: 'manifest', compressed: !!compressed,
+      manifest: chunks.map((c) => ({ fingerprint: c.fingerprint, size: c.size })),
+      status: 'uploaded', version: (file.version || 0) + 1, updatedAt: now,
+    });
+    delete file.blobName; delete file.chunks;     // not a single-blob file
+    await saveFile(file);
+    await emitChange(file, file.version > 1 ? 'updated' : 'created');
+    res.status(201).json(file);
+  } catch (err) {
+    console.error('commit-manifest error:', err.message);
+    res.status(500).json({ error: 'commit_manifest_failed', detail: err.message });
+  }
+});
+
+// GET /files/:id/manifest -> { file, compressed, chunks:[{fingerprint,size,url(readSAS)}] }
+// The client fetches each chunk blob directly, concatenates in order, decompresses if
+// needed, and verifies against the full-file fingerprint. (Bytes never transit us.)
+app.get('/files/:id/manifest', requireAuth(), async (req, res) => {
+  const file = await getFile(req.params.id);
+  if (!file) return res.status(404).json({ error: 'file_not_found' });
+  if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
+  if (file.storage !== 'manifest' || !file.manifest) return res.status(409).json({ error: 'not_manifest_file' });
+  res.json({
+    file: { id: file.id, name: file.name, size: file.size, mimeType: file.mimeType, fingerprint: file.fingerprint, version: file.version },
+    compressed: file.compressed,
+    chunks: file.manifest.map((c) => ({
+      fingerprint: c.fingerprint, size: c.size,
+      url: downloadSasUrl(chunkBlobName(c.fingerprint, file.compressed)),
+    })),
+  });
+});
+
 // ── FR3: share ────────────────────────────────────────────────────────────────
 // POST /files/:id/share { users: ["bob", ...] } -> grant read access (owner only).
 // Each grant is an ACL edge in the shares container. Sharer identity is from the token.
@@ -267,8 +347,12 @@ app.get('/files/:id', requireAuth(), async (req, res) => {
   if (!file) return res.status(404).json({ error: 'file_not_found' });
   if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
 
-  // Only hand back a download URL once the bytes are actually there. Large-file uploads
-  // are content-addressed (blobName = fingerprint); single-shot Phase-1 files use the id.
+  // Manifest files (Phase 6) are downloaded chunk-by-chunk via /files/:id/manifest.
+  if (file.storage === 'manifest') {
+    return res.json({ file, downloadUrl: null, manifestUrl: `/files/${file.id}/manifest` });
+  }
+  // Single-blob files: large-file uploads are content-addressed (blobName = fingerprint);
+  // single-shot Phase-1 files use the id.
   const downloadUrl = file.status === 'uploaded' ? downloadSasUrl(file.blobName ?? file.id) : null;
   res.json({ file, downloadUrl });
 });
@@ -279,6 +363,7 @@ app.get('/files/:id/content', requireAuth(), async (req, res) => {
   const file = await getFile(req.params.id);
   if (!file) return res.status(404).json({ error: 'file_not_found' });
   if (!(await canRead(file, req.user.sub))) return res.status(403).json({ error: 'forbidden' });
+  if (file.storage === 'manifest') return res.status(409).json({ error: 'use_manifest_endpoint', manifestUrl: `/files/${file.id}/manifest` });
   if (file.status !== 'uploaded') return res.status(409).json({ error: 'not_uploaded_yet' });
   res.redirect(302, downloadSasUrl(file.blobName ?? file.id));
 });

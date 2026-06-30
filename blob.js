@@ -52,7 +52,17 @@ function sasUrl(blobName, perms) {
     expiresOn,
   }, cred()).toString();
   const base = `https://${config.storage.account}.blob.core.windows.net`;
-  return `${base}/${config.storage.container}/${encodeURIComponent(blobName)}?${sas}`;
+  // Encode each path segment but keep '/' so virtual-directory blob names (e.g. the
+  // content-addressed "chunk/<fp>" used in Phase 6) resolve to the same name we signed.
+  const encodedName = blobName.split('/').map(encodeURIComponent).join('/');
+  return `${base}/${config.storage.container}/${encodedName}?${sas}`;
+}
+
+// Phase 6: content-addressed chunk blob name. Each chunk is stored once, keyed by the
+// SHA-256 of its RAW bytes, so identical chunks (across files AND versions) dedup. The
+// ".gz" suffix keeps a compressed copy distinct from a raw one of the same content.
+export function chunkBlobName(fingerprint, compressed) {
+  return `chunk/${fingerprint}${compressed ? '.gz' : ''}`;
 }
 
 // Upload URL: create + write only. The client PUTs the bytes straight to this URL.

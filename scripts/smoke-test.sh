@@ -86,5 +86,12 @@ else
   echo "  SKIP large-file proof (node not found)"
 fi
 
+# ── Phase 6: DD2 fast — compression + delta sync (CDC) ─────────────────────────
+if command -v node >/dev/null 2>&1; then
+  node "$(dirname "$0")/delta-sync.mjs" "$BASE"     # compression + CDC delta proof (self-asserts)
+else
+  echo "  SKIP delta-sync proof (node not found)"
+fi
+
 rm -f "$TMP" "$DL" "$BDL"
 echo "✅ all smoke tests passed"
