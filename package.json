@@ -1,0 +1,17 @@
+{
+  "name": "dropbox-azure",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Guided learning build of the hellointerview Dropbox design on Azure",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@azure/cosmos": "^4.9.3",
+    "@azure/storage-blob": "^12.28.0",
+    "express": "^5.2.1",
+    "redis": "^6.0.0",
+    "ws": "^8.21.0"
+  }
+}

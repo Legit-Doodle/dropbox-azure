@@ -1,0 +1,17 @@
+node_modules/
+.env
+*.log
+.DS_Store
+
+# Local resource-name / secret dotfiles (never commit)
+.cosmos-account
+.storage-name
+.acr-name
+.app-fqdn
+.redis-name
+
+# Bicep build artifact
+infra/main.json
+
+# Test scratch files
+/tmp-*
