@@ -69,5 +69,15 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/files/$FILE_ID/shar
   -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{"users":["carol"]}')
 [ "$CODE" = "403" ] && pass "non-owner re-share denied (403)" || fail "reshare authz ($CODE)"
 
+# ── Phase 4: FR4 sync (hybrid push + poll) ────────────────────────────────────
+echo "▶ Phase 4 — sync"
+CNT=$(curl -fs "$BASE/files/changes?since=" -H "Authorization: Bearer $TOKEN" | jqpy "['changes'].__len__()")
+[ "$CNT" -ge 1 ] && pass "GET /files/changes returns changes ($CNT)" || fail "changes feed empty"
+if command -v node >/dev/null 2>&1; then
+  node "$(dirname "$0")/sync-check.mjs" "$BASE"   # WS push + polling proof (self-asserts)
+else
+  echo "  SKIP ws push proof (node not found)"
+fi
+
 rm -f "$TMP" "$DL" "$BDL"
 echo "✅ all smoke tests passed"

@@ -5,13 +5,14 @@ import { config, validateConfig } from './config.js';
 import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, cosmosReady } from './db.js';
 import { uploadSasUrl, downloadSasUrl, blobExists, ensureContainer, blobReady } from './blob.js';
 import { issueToken, requireAuth } from './auth.js';
+import { attachSyncWS, emitChange, emitToUsers, getChanges, connectedUsers } from './sync.js';
 
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '256kb' }));   // metadata only — bytes never hit this server
 
 app.get('/health', (_req, res) =>
-  res.json({ ok: true, cosmos: cosmosReady(), storage: blobReady() }));
+  res.json({ ok: true, cosmos: cosmosReady(), storage: blobReady(), wsClients: connectedUsers() }));
 
 // Dev-only: mint a token for a user id without a real login. Teaching aid.
 app.post('/dev/token', (req, res) => {
@@ -77,9 +78,12 @@ app.patch('/files/:id', requireAuth(), async (req, res) => {
   if (req.body?.status === 'uploaded') {
     const exists = await blobExists(file.id);
     if (!exists) return res.status(409).json({ error: 'blob_not_uploaded_yet' });
+    const wasUploaded = file.status === 'uploaded';
     file.status = 'uploaded';
     file.updatedAt = new Date().toISOString();
     await saveFile(file);
+    // Tell every device that can see this file to sync it (instant push half of FR4).
+    await emitChange(file, wasUploaded ? 'updated' : 'created');
   }
   res.json(file);
 });
@@ -106,7 +110,18 @@ app.post('/files/:id/share', requireAuth(), async (req, res) => {
     await addShare(file.id, u, req.user.sub);
     shared.push(u);
   }
+  // The file just "appeared" for these users — push it so their devices pull it in.
+  if (shared.length) emitToUsers(file, 'created', shared);
   res.status(201).json({ fileId: file.id, sharedWith: shared });
+});
+
+// GET /files/changes?since=<ISO> -> { changes:[ChangeEvent], cursor }
+// The polling safety net. Client stores `cursor` and passes it back as `since` next time,
+// so even if its WebSocket dropped, it eventually reconciles every change it can see.
+app.get('/files/changes', requireAuth(), async (req, res) => {
+  const cursor = new Date().toISOString();   // capture BEFORE querying to avoid gaps
+  const changes = await getChanges(req.user.sub, req.query.since || '');
+  res.json({ changes, cursor });
 });
 
 // GET /files/shared -> files OTHER people shared with me. Single-partition query on the
@@ -148,6 +163,7 @@ app.get('/files/:id/content', requireAuth(), async (req, res) => {
 });
 
 const server = createServer(app);
+attachSyncWS(server);   // FR4 remote→local: WebSocket push at ws://<host>/sync?token=...
 
 async function start() {
   const problems = validateConfig();

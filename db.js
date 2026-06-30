@@ -96,3 +96,46 @@ export async function listSharesForUser(userId) {
   }).fetchAll();
   return resources;
 }
+
+// Reverse lookup for sync push: who is this file shared with? Cross-partition on shares
+// (partition key is sharedWith), but changes are far rarer than reads, so it's cheap.
+export async function listShareTargets(fileId) {
+  const { shares } = init();
+  const { resources } = await shares.items.query({
+    query: 'SELECT c.sharedWith FROM c WHERE c.fileId = @f',
+    parameters: [{ name: '@f', value: fileId }],
+  }).fetchAll();
+  return resources.map((r) => r.sharedWith);
+}
+
+// --- Sync change feed ---
+// Everything the user can SEE (owned + shared) that changed after `since` (ISO string).
+// ISO-8601 strings sort chronologically, so a lexicographic '>' is a time comparison.
+export async function listChangesForUser(userId, since) {
+  const { files } = init();
+  const sinceIso = since || '1970-01-01T00:00:00.000Z';
+
+  const owned = (await files.items.query({
+    query: 'SELECT * FROM c WHERE c.uploadedBy = @u AND c.updatedAt > @s',
+    parameters: [{ name: '@u', value: userId }, { name: '@s', value: sinceIso }],
+  }).fetchAll()).resources;
+
+  // Shared-with-me: resolve each ACL edge to fresh metadata, keep the recently-changed.
+  const shared = [];
+  for (const e of await listSharesForUser(userId)) {
+    const f = await getFile(e.fileId);
+    if (f && f.updatedAt > sinceIso) shared.push(f);
+  }
+
+  // Merge (dedupe by id), oldest→newest, project to ChangeEvents.
+  const byId = new Map();
+  for (const f of [...owned, ...shared]) byId.set(f.id, f);
+  return [...byId.values()]
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? -1 : 1))
+    .map((f) => ({
+      fileId: f.id,
+      type: f.createdAt === f.updatedAt ? 'created' : 'updated',
+      ts: f.updatedAt,
+      file: f,
+    }));
+}
