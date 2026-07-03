@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Design Dropbox on Azure — interactive walkthrough</title>
+<style>
+  :root{
+    --bg:#0b1220; --panel:#131c2e; --panel2:#1b2740; --ink:#e6edf7; --muted:#8ea3c4;
+    --line:#2a3a5c; --blob:#f5a623; --cosmos:#4f8cff; --redis:#ff5c5c; --app:#38d39f;
+    --client:#c78bff; --accent:#7ce0ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:15px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+    background:linear-gradient(160deg,#0b1220,#0d1526);color:var(--ink);padding:24px}
+  h1{font-size:24px;margin:0 0 4px} h2{font-size:18px;margin:26px 0 10px;color:var(--accent)}
+  .sub{color:var(--muted);margin:0 0 18px}
+  .wrap{max-width:1080px;margin:0 auto}
+  .stage{display:grid;grid-template-columns:1fr 320px;gap:18px;align-items:start}
+  @media(max-width:900px){.stage{grid-template-columns:1fr}}
+  .diagram{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;position:relative;min-height:430px}
+  .node{position:absolute;border-radius:10px;padding:10px 12px;font-size:12.5px;border:1.5px solid;
+    background:var(--panel2);transition:.35s;filter:grayscale(.4) opacity(.55);min-width:96px;text-align:center}
+  .node .t{font-weight:700;font-size:13px} .node .d{color:var(--muted);font-size:11px;margin-top:2px}
+  .node.on{filter:none;transform:scale(1.06);box-shadow:0 0 0 3px rgba(124,224,255,.15)}
+  #client{border-color:var(--client);left:20px;top:180px}
+  #app{border-color:var(--app);left:250px;top:180px;min-width:150px}
+  #cosmos{border-color:var(--cosmos);left:520px;top:70px}
+  #blob{border-color:var(--blob);left:520px;top:190px}
+  #redis{border-color:var(--redis);left:520px;top:310px}
+  #app2{border-color:var(--app);left:250px;top:320px;min-width:150px}
+  svg.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  .wire{stroke:var(--line);stroke-width:2;fill:none;transition:.35s;opacity:.3}
+  .wire.on{stroke:var(--accent);opacity:1;stroke-width:2.6}
+  .wire.bytes{stroke-dasharray:6 5}
+  .side{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+  .tab{padding:7px 11px;border-radius:999px;border:1px solid var(--line);background:var(--panel);
+    color:var(--muted);cursor:pointer;font-size:12.5px;transition:.2s}
+  .tab.on{background:var(--accent);color:#04121b;border-color:var(--accent);font-weight:700}
+  .steps{list-style:none;margin:0;padding:0;counter-reset:s}
+  .steps li{padding:9px 10px 9px 38px;border-radius:9px;position:relative;color:var(--muted);
+    cursor:pointer;margin-bottom:5px;border:1px solid transparent;font-size:13px}
+  .steps li:before{counter-increment:s;content:counter(s);position:absolute;left:9px;top:8px;
+    width:20px;height:20px;border-radius:50%;background:var(--panel2);color:var(--ink);
+    font-size:11px;display:grid;place-items:center;border:1px solid var(--line)}
+  .steps li.on{background:var(--panel2);color:var(--ink);border-color:var(--line)}
+  .steps li.on:before{background:var(--accent);color:#04121b;border-color:var(--accent)}
+  .ctrls{display:flex;gap:8px;margin-top:12px}
+  .btn{flex:1;padding:9px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);
+    color:var(--ink);cursor:pointer;font-size:13px}
+  .btn:hover{border-color:var(--accent)}
+  .note{background:var(--panel2);border-left:3px solid var(--accent);border-radius:6px;
+    padding:8px 10px;font-size:12.5px;color:var(--muted);margin-top:12px;min-height:52px}
+  .badge{display:inline-block;font-size:10.5px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted);margin-left:6px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:8px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .card h3{margin:0 0 6px;font-size:14px;color:var(--accent)} .card p{margin:0;color:var(--muted);font-size:13px}
+  code{background:#0a1322;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12px;color:var(--accent)}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:11.5px;color:var(--muted)}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Design Dropbox — on Azure <span class="badge">interactive</span></h1>
+  <p class="sub">A control-plane file service: bytes go <b>client ⇄ Blob</b> directly via signed URLs; the app only stores metadata, signs SAS, and pushes sync events. Click a flow, then step through it.</p>
+
+  <div class="stage">
+    <div class="diagram">
+      <svg class="wires" viewBox="0 0 620 430" preserveAspectRatio="none">
+        <path id="w-cli-app"  class="wire" d="M150,205 L250,205"/>
+        <path id="w-app-cos"  class="wire" d="M400,200 C460,200 470,110 520,100"/>
+        <path id="w-app-blob" class="wire" d="M400,215 L520,215"/>
+        <path id="w-cli-blob" class="wire bytes" d="M120,230 C120,400 470,400 545,235"/>
+        <path id="w-app-redis" class="wire" d="M340,215 C360,300 470,330 520,330"/>
+        <path id="w-redis-app2" class="wire" d="M520,345 C430,360 400,345 400,340"/>
+        <path id="w-app2-cli" class="wire" d="M250,330 C160,330 150,250 150,225"/>
+      </svg>
+      <div class="node on" id="client"><div class="t">Client</div><div class="d">chunk · hash · gzip</div></div>
+      <div class="node on" id="app"><div class="t">dropbox-app</div><div class="d">control plane · replica A</div></div>
+      <div class="node" id="cosmos"><div class="t">Cosmos DB</div><div class="d">FileMeta · shares</div></div>
+      <div class="node" id="blob"><div class="t">Blob Storage</div><div class="d">bytes · chunks</div></div>
+      <div class="node" id="redis"><div class="t">Redis</div><div class="d">sync pub/sub</div></div>
+      <div class="node" id="app2"><div class="t">dropbox-app</div><div class="d">replica B</div></div>
+      <div class="legend">
+        <span><span class="dot" style="background:var(--client)"></span>client</span>
+        <span><span class="dot" style="background:var(--app)"></span>app (N replicas)</span>
+        <span><span class="dot" style="background:var(--cosmos)"></span>metadata</span>
+        <span><span class="dot" style="background:var(--blob)"></span>bytes</span>
+        <span><span class="dot" style="background:var(--redis)"></span>sync bus</span>
+        <span>— — — bytes (direct to Blob)</span>
+      </div>
+    </div>
+
+    <div class="side">
+      <div class="tabs" id="tabs"></div>
+      <ol class="steps" id="steps"></ol>
+      <div class="ctrls">
+        <button class="btn" id="prev">‹ Prev</button>
+        <button class="btn" id="next">Next ›</button>
+      </div>
+      <div class="note" id="note"></div>
+    </div>
+  </div>
+
+  <h2>The five ideas that carry the whole design</h2>
+  <div class="cards">
+    <div class="card"><h3>Control plane, not data plane</h3><p>The app never touches file bytes. It signs a short-lived <code>SAS</code> URL and the client talks to Blob directly — so a tiny service handles 50&nbsp;GB files.</p></div>
+    <div class="card"><h3>Two stores, two jobs</h3><p>Durable metadata + ACLs → <b>Cosmos</b>; raw bytes → <b>Blob</b>. Never put file bytes in your database.</p></div>
+    <div class="card"><h3>Chunking = progress + resume + dedup</h3><p>Client splits the file, SHA-256s each piece, uploads via <b>Block Blobs</b>. Resume skips staged blocks; identical content dedups.</p></div>
+    <div class="card"><h3>CDC beats fixed chunks</h3><p>Content-Defined Chunking anchors boundaries to content via a rolling hash — a 1-byte edit re-uploads ~1 chunk, not the whole file.</p></div>
+    <div class="card"><h3>Sync is hybrid + cross-replica</h3><p>WebSocket push for speed, polling as a safety net. A socket lives on one replica, so <b>Redis pub/sub</b> fans changes to all.</p></div>
+    <div class="card"><h3>Signing a URL is authorization</h3><p><code>canRead = owner ∨ share-edge</code>. A SAS is a bearer token, so it's HTTPS-pinned and expires in minutes.</p></div>
+  </div>
+</div>
+
+<script>
+const N = { client:'client', app:'app', app2:'app2', cosmos:'cosmos', blob:'blob', redis:'redis' };
+const W = {
+  cliApp:'w-cli-app', appCos:'w-app-cos', appBlob:'w-app-blob',
+  cliBlob:'w-cli-blob', appRedis:'w-app-redis', redisApp2:'w-redis-app2', app2Cli:'w-app2-cli'
+};
+const flows = {
+  Upload: [
+    { nodes:['client','app'], wires:['cliApp'], t:'Client POSTs /files with {name,size}. Identity comes from the signed token, not the body.' },
+    { nodes:['app','cosmos'], wires:['appCos'], t:'App writes FileMetadata (status:"uploading") to Cosmos and signs a create+write SAS URL for the blob.' },
+    { nodes:['client','blob'], wires:['cliBlob'], t:'Client PUTs the raw bytes DIRECTLY to Blob Storage with the SAS — the app never sees a byte.' },
+    { nodes:['client','app','blob'], wires:['cliApp','appBlob'], t:'Client PATCHes /files/:id. App verifies the blob exists, flips status to "uploaded", emits a change.' },
+  ],
+  Download: [
+    { nodes:['client','app'], wires:['cliApp'], t:'Client GETs /files/:id. App checks canRead (owner or shared-with).' },
+    { nodes:['app','cosmos'], wires:['appCos'], t:'App reads metadata and signs a short-lived, read-only (sp=r), HTTPS-only SAS.' },
+    { nodes:['client','blob'], wires:['cliBlob'], t:'Client GETs the bytes DIRECTLY from Blob. In prod this is a CDN signed URL for edge caching.' },
+  ],
+  Share: [
+    { nodes:['client','app'], wires:['cliApp'], t:'Owner POSTs /files/:id/share {users:[…]}. Owner-only — non-owners get 403.' },
+    { nodes:['app','cosmos'], wires:['appCos'], t:'App writes an ACL edge {id:"fileId:userId", partition:sharedWith} — point-read for "can Y read X?" AND list for "shared with Y".' },
+    { nodes:['app','redis'], wires:['appRedis'], t:'The file just "appeared" for those users → a change event is pushed so their devices pull it in.' },
+  ],
+  Sync: [
+    { nodes:['client','app'], wires:['cliApp'], t:'Each device opens ONE WebSocket: ws://…/sync?token=… (auth in the query — browsers can\'t set WS headers).' },
+    { nodes:['app2','redis'], wires:['appRedis'], t:'A change is processed on replica B (upload/confirm/share). B publishes the ChangeEvent to Redis.' },
+    { nodes:['redis','app'], wires:['redisApp2'], t:'EVERY replica subscribes. The replica holding this user\'s socket (A) receives the event…' },
+    { nodes:['app','client'], wires:['app2Cli'], t:'…and pushes it down the socket in real time. Polling GET /files/changes?since= is the safety net for missed pushes.' },
+  ],
+  'Large files': [
+    { nodes:['client'], wires:[], t:'Client chunks the file into 8MB pieces and SHA-256s each chunk AND the whole file (the fingerprint).' },
+    { nodes:['client','app','blob'], wires:['cliApp','appBlob'], t:'POST /files/initiate. If the fingerprint\'s blob already exists → DEDUP: instant upload, 0 bytes. Else the app returns a write SAS + the MISSING blocks.' },
+    { nodes:['client','blob'], wires:['cliBlob'], t:'Client stages each chunk with Put Block (direct to Blob). PATCH /chunks marks progress (verified via Get Block List = Azure\'s ListParts).' },
+    { nodes:['client','app','blob'], wires:['cliApp','appBlob'], t:'RESUME after a drop: re-initiate → only the not-yet-staged blocks come back. POST /complete assembles them with Put Block List.' },
+  ],
+  'Delta sync': [
+    { nodes:['client'], wires:[], t:'Content-Defined Chunking: a rolling hash cuts boundaries at content patterns, so an edit shifts only nearby boundaries.' },
+    { nodes:['client','app','blob'], wires:['cliApp','appBlob'], t:'POST /chunks/probe with the chunk fingerprints. App answers which it already has → only CHANGED chunks are missing.' },
+    { nodes:['client','blob'], wires:['cliBlob'], t:'Client uploads only the changed chunk(s), gzip-compressed if the type is compressible (skip png/mp4). A 1-byte edit ⇒ ~1 chunk.' },
+    { nodes:['client','app','cosmos'], wires:['cliApp','appCos'], t:'POST /files/commit-manifest stores the new VERSION as an ordered list of chunk fingerprints. Unchanged chunks are reused.' },
+  ],
+};
+
+let flow = 'Upload', i = 0;
+const tabsEl = document.getElementById('tabs');
+const stepsEl = document.getElementById('steps');
+const noteEl = document.getElementById('note');
+
+Object.keys(flows).forEach(name=>{
+  const b=document.createElement('div'); b.className='tab'+(name===flow?' on':''); b.textContent=name;
+  b.onclick=()=>{flow=name;i=0;render();}; tabsEl.appendChild(b);
+});
+
+function clearFx(){
+  Object.values(N).forEach(id=>document.getElementById(id).classList.remove('on'));
+  Object.values(W).forEach(id=>document.getElementById(id).classList.remove('on'));
+}
+function applyStep(){
+  clearFx();
+  const s=flows[flow][i];
+  s.nodes.forEach(n=>document.getElementById(N[n]).classList.add('on'));
+  s.wires.forEach(w=>document.getElementById(W[w]).classList.add('on'));
+  noteEl.textContent=s.t;
+  [...stepsEl.children].forEach((li,k)=>li.classList.toggle('on',k===i));
+}
+function render(){
+  [...tabsEl.children].forEach(t=>t.classList.toggle('on',t.textContent===flow));
+  stepsEl.innerHTML='';
+  flows[flow].forEach((s,k)=>{
+    const li=document.createElement('li'); li.textContent=s.t.split('.')[0]+'.';
+    li.onclick=()=>{i=k;applyStep();}; stepsEl.appendChild(li);
+  });
+  i=Math.min(i,flows[flow].length-1); applyStep();
+}
+document.getElementById('next').onclick=()=>{i=(i+1)%flows[flow].length;applyStep();};
+document.getElementById('prev').onclick=()=>{i=(i-1+flows[flow].length)%flows[flow].length;applyStep();};
+render();
+</script>
+</body>
+</html>
