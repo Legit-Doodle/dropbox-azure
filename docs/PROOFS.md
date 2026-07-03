@@ -62,8 +62,12 @@ no anonymous blob access. Every up/download URL is a short-lived, HTTPS-pinned S
 ## Reproduce
 ```bash
 ./scripts/deploy.sh                                    # build + deploy everything
+./scripts/set-cors.sh                                  # allow the browser demo (Blob CORS)
 ./scripts/smoke-test.sh https://<app-fqdn>             # all 8 phases
 node scripts/chunk-upload.mjs https://<app-fqdn>       # large-file resume + dedup
 node scripts/delta-sync.mjs  https://<app-fqdn>        # compression + CDC delta sync
 ./scripts/teardown.sh delete                           # remove everything
 ```
+
+> Note: the resource group captured above was torn down with `./scripts/teardown.sh delete`
+> after these proofs were recorded. Re-run `./scripts/deploy.sh` to stand it back up.

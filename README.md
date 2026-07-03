@@ -16,6 +16,21 @@ sync), deployed to **Azure Container Apps** across multiple replicas.
 
 ---
 
+## Screenshots
+
+**Interactive design walkthrough** — `docs/design-visualization.html`: an architecture diagram with
+clickable, step-through request flows (upload, download, share, sync, large files, delta sync).
+
+![Interactive design visualization](docs/screenshot-visualization.png)
+
+**In-browser upload demo** — `webapp.html` (served at `/`): the file is chunked & SHA-256'd in the
+browser, each 8 MB block is uploaded **directly to Blob** with a live progress bar, and it supports
+pause/resume + instant dedup.
+
+![Browser upload demo](docs/screenshot-demo.png)
+
+---
+
 ## The problem
 **Functional requirements**
 1. Upload a file from any device.
