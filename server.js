@@ -1,6 +1,7 @@
 import express from 'express';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { config, validateConfig } from './config.js';
 import { saveFile, getFile, listFilesByOwner, addShare, getShare, listSharesForUser, findUploadingByFingerprint, cosmosReady } from './db.js';
 import { uploadSasUrl, downloadSasUrl, blockUploadSasUrl, getUncommittedBlockIds, commitBlocks, blobExists, chunkBlobName, ensureContainer, blobReady } from './blob.js';
@@ -14,6 +15,11 @@ app.use(express.json({ limit: '4mb' }));   // metadata + chunk manifest only —
 
 app.get('/health', (_req, res) =>
   res.json({ ok: true, cosmos: cosmosReady(), storage: blobReady(), bus: busReady(), wsClients: connectedUsers() }));
+
+// Browser upload demo (webapp.html). Served by the app so the browser origin matches the
+// API origin (same-origin API calls); the browser still PUTs bytes DIRECTLY to Blob via SAS
+// (that cross-origin PUT needs Storage CORS to allow this app's origin — see scripts/set-cors.sh).
+app.get(['/', '/app'], (_req, res) => res.sendFile(join(import.meta.dirname, 'webapp.html')));
 
 // Dev-only: mint a token for a user id without a real login. Teaching aid.
 app.post('/dev/token', (req, res) => {

@@ -92,7 +92,8 @@ service) when the design first needs it.
 | `bus.js`      | Redis pub/sub — cross-replica sync |
 | `cdc.js`      | Content-Defined Chunking (rolling hash) + smart-compression policy |
 | `Dockerfile`  | Container image |
-| `scripts/`    | `deploy.sh`, `teardown.sh`, `smoke-test.sh`, and per-phase proof clients |
+| `webapp.html` | In-browser upload demo (served at `GET /`) |
+| `scripts/`    | `deploy.sh`, `set-cors.sh`, `teardown.sh`, `smoke-test.sh`, and per-phase proof clients |
 
 ### Key endpoints
 | Method & path | Purpose |
@@ -123,9 +124,17 @@ node server.js
 ```bash
 az login
 ./scripts/deploy.sh                          # ACR build → Container Apps env → Redis → app (2..4 replicas)
+./scripts/set-cors.sh                         # allow the browser demo to PUT/GET Blob directly
 ./scripts/smoke-test.sh https://<app-fqdn>   # prints at the end of deploy
 ```
 See [`docs/PROOFS.md`](docs/PROOFS.md) for captured live output.
+
+## Browser upload demo
+Open the app URL (`https://<app-fqdn>/`) in a browser: `webapp.html` (served by the app) is a
+live demo that chunks + SHA-256s a file **in the browser**, uploads each 8&nbsp;MB block
+**directly to Blob** via a signed URL with a real progress bar, and supports **pause/resume**
+and **instant dedup** (upload the same file twice). Because the browser PUTs cross-origin to
+Blob, run `./scripts/set-cors.sh` once to allow the app origin.
 
 ## Teardown & cost
 ```bash
